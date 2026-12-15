@@ -1,100 +1,68 @@
-// Наполнение MongoDB демонстрационными профилями врачей.
-// Запуск: node mongo/seed.js
+// Документы отзывов для карточек врачей из PostgreSQL.
+// Сид идемпотентный: существующие отзывы не трогает, создаёт документы только
+// для новых карточек и пересчитывает рейтинг в PostgreSQL.
+// Запуск: node mongo/seed.js (выполняется после миграций и сидов PostgreSQL)
 require('dotenv').config();
 
 const { connectMongo, mongoose } = require('./connection');
 const DoctorProfile = require('./models/DoctorProfile');
+const { sequelize, Doctor } = require('../models');
+const { syncDoctorRating } = require('../lib/reviews');
 
-const PROFILES = [
-  {
-    fullName: 'Анна Ковалевская',
-    specialty: 'Кардиолог',
-    experienceYears: 12,
-    pricePerHour: 90,
-    formats: ['chat', 'video'],
-    tags: ['экг', 'гипертония', 'взрослые'],
-    contacts: { email: 'kovalevskaya@medconnect.by', phone: '+375 29 111-11-11', city: 'Минск' },
-    reviews: [
-      { author: 'Иван Петров', rating: 5, comment: 'Подробно разобрала результаты ЭКГ' },
-      { author: 'Елена Гурская', rating: 4, comment: 'Внимательный врач, но приём начался позже' },
-    ],
-    schedule: [
-      { day: 'mon', slots: ['09:00', '09:30', '10:00'] },
-      { day: 'wed', slots: ['14:00', '14:30'] },
-    ],
-  },
-  {
-    fullName: 'Сергей Дубовик',
-    specialty: 'Терапевт',
-    experienceYears: 7,
-    pricePerHour: 50,
-    formats: ['chat'],
-    tags: ['орви', 'справки', 'первичный приём'],
-    contacts: { email: 'dubovik@medconnect.by', phone: '+375 29 222-22-22', city: 'Минск' },
-    reviews: [
-      { author: 'Мария Сидорова', rating: 5, comment: 'Быстро ответил в чате' },
-    ],
-    schedule: [
-      { day: 'tue', slots: ['11:00', '11:20', '11:40'] },
-    ],
-  },
-  {
-    fullName: 'Ольга Радевич',
-    specialty: 'Дерматолог',
-    experienceYears: 15,
-    pricePerHour: 80,
-    formats: ['video'],
-    tags: ['акне', 'дети', 'фотодиагностика'],
-    contacts: { email: 'radevich@medconnect.by', phone: '+375 29 333-33-33', city: 'Гродно' },
-    reviews: [
-      { author: 'Алексей Морозов', rating: 5, comment: 'Помогла по фотографиям, без визита' },
-      { author: 'Ольга Климова', rating: 5, comment: 'Очень довольна консультацией' },
-      { author: 'Иван Петров', rating: 3, comment: 'Пришлось долго ждать ответа' },
-    ],
-    schedule: [
-      { day: 'thu', slots: ['14:00', '15:00'] },
-      { day: 'fri', slots: ['10:00'] },
-    ],
-  },
-  {
-    fullName: 'Павел Гриневич',
-    specialty: 'Невролог',
-    experienceYears: 9,
-    pricePerHour: 110,
-    formats: ['chat', 'video'],
-    tags: ['мигрень', 'бессонница', 'взрослые'],
-    contacts: { email: 'grinevich@medconnect.by', phone: '+375 29 444-44-44', city: 'Брест' },
-    reviews: [
-      { author: 'Ольга Климова', rating: 4, comment: 'Назначил понятную схему лечения' },
-    ],
-    schedule: [
-      { day: 'mon', slots: ['16:00', '16:30'] },
-      { day: 'sat', slots: ['10:00', '10:30', '11:00'] },
-    ],
-  },
-];
+const DEMO_REVIEWS = {
+  'Анна Ковалевская': [
+    { author: 'Иван Петров', rating: 5, comment: 'Подробно разобрала результаты ЭКГ' },
+    { author: 'Елена Гурская', rating: 4, comment: 'Внимательный врач, но приём начался позже' },
+  ],
+  'Сергей Дубовик': [
+    { author: 'Мария Сидорова', rating: 5, comment: 'Быстро ответил в чате' },
+  ],
+  'Ольга Радевич': [
+    { author: 'Алексей Морозов', rating: 5, comment: 'Помогла по фотографиям, без визита' },
+    { author: 'Ольга Климова', rating: 5, comment: 'Очень довольна консультацией' },
+    { author: 'Иван Петров', rating: 3, comment: 'Пришлось долго ждать ответа' },
+  ],
+  'Павел Гриневич': [
+    { author: 'Ольга Климова', rating: 4, comment: 'Назначил понятную схему лечения' },
+  ],
+  'Марина Жук': [
+    { author: 'Татьяна Орлова', rating: 5, comment: 'Наконец подобрали дозировку, спасибо' },
+  ],
+  'Наталья Шевчук': [
+    { author: 'Виктор Сенько', rating: 4, comment: 'Толково объяснила результаты гастроскопии' },
+  ],
+};
 
 async function main() {
   await connectMongo();
+  if (mongoose.connection.readyState !== 1) throw new Error('MongoDB is not connected');
 
-  const removed = await DoctorProfile.deleteMany({});
-  console.log(`removed documents: ${removed.deletedCount}`);
+  // Документы ЛР6 без привязки к карточке PostgreSQL удаляются
+  const legacy = await DoctorProfile.deleteMany({ pgDoctorId: { $exists: false } });
+  if (legacy.deletedCount) console.log(`removed legacy profiles: ${legacy.deletedCount}`);
+  await DoctorProfile.syncIndexes();
 
-  const created = await DoctorProfile.insertMany(PROFILES);
-  console.log(`inserted documents: ${created.length}`);
-
-  for (const doctor of created) {
-    console.log(
-      `  ${doctor.fullName.padEnd(20)} | ${doctor.specialty.padEnd(12)}`
-      + ` | отзывов: ${doctor.reviewsCount} | средняя оценка: ${doctor.averageRating()}`
-      + ` | дней в расписании: ${doctor.schedule.length}`
+  const doctors = await Doctor.findAll({ order: [['id', 'ASC']] });
+  let created = 0;
+  for (const doctor of doctors) {
+    const result = await DoctorProfile.updateOne(
+      { pgDoctorId: doctor.id },
+      { $setOnInsert: { pgDoctorId: doctor.id, reviews: DEMO_REVIEWS[doctor.fullName] || [] } },
+      { upsert: true }
     );
+    if (result.upsertedCount) created += 1;
+    const summary = await syncDoctorRating(doctor.id);
+    console.log(`  ${doctor.fullName.padEnd(20)} | отзывов: ${summary.count} | рейтинг: ${summary.average}`);
   }
+  console.log(`doctor profiles created: ${created}, total cards: ${doctors.length}`);
 
   await mongoose.connection.close();
+  await sequelize.close();
 }
 
-main().catch((err) => {
-  console.error('seed failed:', err.message);
+main().catch(async (err) => {
+  console.error('mongo seed failed:', err.message);
+  await mongoose.connection.close().catch(() => {});
+  await sequelize.close().catch(() => {});
   process.exit(1);
 });

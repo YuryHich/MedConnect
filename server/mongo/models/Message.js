@@ -25,6 +25,7 @@ messageSchema.statics.history = function history(consultationId, limit = 50) {
   return this.find({ consultationId })
     .sort({ createdAt: -1 })
     .limit(limit)
+    .lean()
     .then((rows) => rows.reverse());
 };
 

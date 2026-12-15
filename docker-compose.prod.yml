@@ -1,0 +1,28 @@
+# Публикация на одной виртуальной машине (VPS) с доменом и HTTPS.
+# Камера в браузере работает только по HTTPS, поэтому снаружи стоит Caddy:
+# он сам получает сертификат Let's Encrypt для DOMAIN и проксирует на frontend.
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+# Наружу открыты только 80 и 443; API, базы и панели БД доступны лишь во внутренней сети.
+services:
+  backend:
+    ports: !reset []
+  frontend:
+    ports: !reset []
+  caddy:
+    image: caddy:2-alpine
+    container_name: medconnect-cp-caddy
+    command: caddy reverse-proxy --from ${DOMAIN:?set DOMAIN in .env} --to frontend:80
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - caddy_data:/data
+    depends_on:
+      - frontend
+    networks:
+      - frontend-net
+    restart: unless-stopped
+
+volumes:
+  caddy_data:
+    name: medconnect_cp_caddy

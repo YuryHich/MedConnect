@@ -1,0 +1,11 @@
+# Разработка без пересборки образов: базы в Docker, API и клиент локально.
+#   docker compose -f docker-compose.yml -f docker-compose.dev.yml up -d db mongo
+#   cd server && npm run dev        (http://localhost:3000)
+#   cd client && npm run dev        (http://localhost:5173)
+services:
+  db:
+    ports:
+      - "5433:5432"
+  mongo:
+    ports:
+      - "27018:27017"

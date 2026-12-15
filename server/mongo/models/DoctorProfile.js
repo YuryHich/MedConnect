@@ -1,102 +1,44 @@
-// Документная модель профиля врача. Демонстрирует главное отличие MongoDB от
-// реляционной модели: отзывы, теги и расписание хранятся внутри одного
-// документа, а не в отдельных таблицах, связанных внешними ключами.
+// Документ отзывов врача в MongoDB. Карточка врача (ФИО, цена, расписание)
+// живёт в PostgreSQL, здесь — только вложенные отзывы, привязанные к ней pgDoctorId.
+// Средний рейтинг и число отзывов после каждой правки переносятся в PostgreSQL.
 const mongoose = require('mongoose');
 
-// Вложенный документ (subdocument) отзыва - отдельная коллекция не создаётся
 const reviewSchema = new mongoose.Schema(
   {
+    userId: { type: Number, default: null },
     author: { type: String, required: true, trim: true },
     rating: { type: Number, required: true, min: 1, max: 5 },
-    comment: { type: String, trim: true, maxlength: 500 },
+    comment: { type: String, trim: true, maxlength: 1000, default: '' },
     createdAt: { type: Date, default: Date.now },
   },
   { _id: true }
 );
 
-// Вложенный документ рабочего дня: массив внутри массива
-const scheduleDaySchema = new mongoose.Schema(
-  {
-    day: {
-      type: String,
-      required: true,
-      enum: ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'],
-    },
-    slots: [{ type: String, match: /^\d{2}:\d{2}$/ }],
-  },
-  { _id: false }
-);
-
 const doctorProfileSchema = new mongoose.Schema(
   {
-    fullName: { type: String, required: true, trim: true },
-    specialty: { type: String, required: true, trim: true, index: true },
-    experienceYears: { type: Number, default: 0, min: 0 },
-    pricePerHour: { type: Number, default: 0, min: 0 },
-    formats: [{ type: String, enum: ['chat', 'video'] }],
-    // массив простых значений
-    tags: [{ type: String, trim: true, lowercase: true }],
-    // массив вложенных документов
+    pgDoctorId: { type: Number, required: true, unique: true },
     reviews: [reviewSchema],
-    // массив вложенных документов, каждый из которых содержит свой массив
-    schedule: [scheduleDaySchema],
-    contacts: {
-      email: { type: String, trim: true, lowercase: true },
-      phone: { type: String, trim: true },
-      city: { type: String, trim: true },
-    },
-    isActive: { type: Boolean, default: true },
   },
-  {
-    timestamps: true,
-    collection: 'doctorProfiles',
-    // виртуальные поля включаются в JSON-ответ сервера
-    toJSON: { virtuals: true },
-    toObject: { virtuals: true },
-  }
+  { timestamps: true, collection: 'doctorProfiles' }
 );
 
-// Составной индекс для типового запроса каталога: активные врачи по специализации
-doctorProfileSchema.index({ specialty: 1, isActive: 1 });
-// Текстовый индекс для поиска по имени и тегам
-doctorProfileSchema.index({ fullName: 'text', tags: 'text' });
-
-// Виртуальное поле: количество отзывов
-doctorProfileSchema.virtual('reviewsCount').get(function reviewsCount() {
-  return this.reviews.length;
-});
-
-// Метод экземпляра: средняя оценка по вложенным отзывам
-doctorProfileSchema.methods.averageRating = function averageRating() {
-  if (this.reviews.length === 0) return 0;
+doctorProfileSchema.methods.summary = function summary() {
+  const count = this.reviews.length;
+  if (count === 0) return { count: 0, average: 0 };
   const sum = this.reviews.reduce((acc, review) => acc + review.rating, 0);
-  return Number((sum / this.reviews.length).toFixed(2));
+  return { count, average: Number((sum / count).toFixed(2)) };
 };
 
-// Метод экземпляра: свободные слоты на указанный день недели
-doctorProfileSchema.methods.slotsForDay = function slotsForDay(day) {
-  return this.schedule.find((entry) => entry.day === day)?.slots ?? [];
+doctorProfileSchema.statics.ensureFor = function ensureFor(pgDoctorId) {
+  return this.updateOne({ pgDoctorId }, { $setOnInsert: { pgDoctorId, reviews: [] } }, { upsert: true });
 };
 
-// Статический метод модели: поиск по специализации
-doctorProfileSchema.statics.findBySpecialty = function findBySpecialty(specialty) {
-  return this.find({ specialty, isActive: true }).sort({ pricePerHour: 1 });
-};
-
-// Статический метод модели: агрегация - средний рейтинг по специализациям
-doctorProfileSchema.statics.ratingBySpecialty = function ratingBySpecialty() {
+// Агрегация для статистики: число отзывов по оценкам 1–5
+doctorProfileSchema.statics.ratingDistribution = function ratingDistribution() {
   return this.aggregate([
-    { $match: { isActive: true } },
     { $unwind: '$reviews' },
-    {
-      $group: {
-        _id: '$specialty',
-        averageRating: { $avg: '$reviews.rating' },
-        reviewsCount: { $sum: 1 },
-        doctors: { $addToSet: '$fullName' },
-      },
-    },
-    { $sort: { averageRating: -1 } },
+    { $group: { _id: '$reviews.rating', count: { $sum: 1 } } },
+    { $sort: { _id: 1 } },
   ]);
 };
 

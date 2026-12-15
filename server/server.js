@@ -1,6 +1,5 @@
-// MedConnect - платформа для онлайн-консультаций с врачами (чат, видео, оплата).
-// Лабораторная работа №7: поверх REST API поднимается Socket.IO для чата
-// консультации в реальном времени. История сообщений хранится в MongoDB.
+// MedConnect — платформа онлайн-консультаций с врачами. Курсовой проект:
+// REST API (Express + PostgreSQL/Sequelize + MongoDB/Mongoose) и Socket.IO для комнаты консультации.
 
 require('dotenv').config();
 
@@ -9,16 +8,20 @@ const http = require('http');
 const path = require('path');
 const cors = require('cors');
 const express = require('express');
+const helmet = require('helmet');
 const { Server } = require('socket.io');
-const { sequelize, User } = require('./models');
-const { authenticate } = require('./middleware/auth');
+const { sequelize } = require('./models');
 const { connectMongo, isMongoConnected, MONGO_URI } = require('./mongo/connection');
 const { attachChat } = require('./sockets/chat');
+const { getLimits } = require('./config/limits');
+const { HttpError } = require('./lib/errors');
+const mailer = require('./lib/mailer');
 const authRouter = require('./routes/auth');
 const consultationsRouter = require('./routes/consultations');
 const doctorsRouter = require('./routes/doctors');
 const messagesRouter = require('./routes/messages');
-const mongoDoctorsRouter = require('./routes/mongoDoctors');
+const metaRouter = require('./routes/meta');
+const statsRouter = require('./routes/stats');
 const usersRouter = require('./routes/users');
 
 const app = express();
@@ -36,117 +39,98 @@ function fileLog(line) {
   }
 }
 
-const io = new Server(httpServer, {
-  cors: { origin: CORS_ORIGIN, methods: ['GET', 'POST'] },
-});
+const corsOrigin = CORS_ORIGIN === '*' ? '*' : CORS_ORIGIN.split(',').map((item) => item.trim());
+const io = new Server(httpServer, { cors: { origin: corsOrigin, methods: ['GET', 'POST'] } });
 attachChat(io);
+app.set('io', io);
 
-// CORS нужен клиентскому React-приложению, работающему с другого origin
-app.use(cors({ origin: CORS_ORIGIN }));
-app.use(express.json());
+// За Nginx реальный IP клиента приходит в X-Forwarded-For (нужен ограничителю частоты)
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(helmet({ crossOriginResourcePolicy: { policy: 'same-site' } }));
+app.use(cors({ origin: corsOrigin }));
+app.use(express.json({ limit: `${getLimits().BODY_LIMIT_KB}kb` }));
 
 const router = express.Router();
 
-// Служебный маршрут проверки работоспособности сервера и соединения с БД
 router.get('/health', async (req, res) => {
   const mongo = isMongoConnected() ? 'connected' : 'disconnected';
   try {
     await sequelize.authenticate();
-    res.json({
-      status: 'ok',
-      service: 'MedConnect API',
-      database: 'connected',
-      mongo,
-    });
+    res.json({ status: 'ok', service: 'MedConnect API', database: 'connected', mongo, mail: mailer.isConfigured() });
   } catch (err) {
-    res.status(503).json({
-      status: 'error', database: 'disconnected', mongo, error: err.message,
-    });
+    res.status(503).json({ status: 'error', database: 'disconnected', mongo, error: err.message });
   }
 });
 
-// GET /profile - защищённый маршрут с данными текущего пользователя
-router.get('/profile', authenticate, async (req, res, next) => {
-  try {
-    const user = await User.findByPk(req.user.id, {
-      include: [{ association: 'consultations' }],
-    });
-    if (!user) {
-      return res.status(404).json({ error: 'User not found' });
-    }
-    return res.status(200).json({
-      ...user.toPublicJSON(),
-      consultationsCount: user.consultations.length,
-      consultations: user.consultations,
-    });
-  } catch (err) {
-    return next(err);
-  }
-});
-
+router.use('/', metaRouter);
 router.use('/auth', authRouter);
 router.use('/consultations', consultationsRouter);
 router.use('/doctors', doctorsRouter);
 router.use('/users', usersRouter);
 router.use('/messages', messagesRouter);
-// документная реализация того же раздела каталога врачей
-router.use('/mongo/doctors', mongoDoctorsRouter);
+router.use('/stats', statsRouter);
 
-// Маршруты доступны и напрямую, и с префиксом /api (используется клиентом в ЛР №5)
-app.use('/', router);
 app.use('/api', router);
+app.use('/', router);
 
-// Обращение к неизвестному маршруту
 app.use((req, res) => {
-  res.status(404).json({ error: `Route ${req.method} ${req.originalUrl} not found` });
+  res.status(404).json({ error: `Маршрут ${req.method} ${req.originalUrl} не найден`, code: 'NOT_FOUND' });
 });
 
-// Глобальный обработчик ошибок
+// Глобальный обработчик ошибок: клиент всегда получает { error, code?, details?, current? }
 app.use((err, req, res, next) => {
-  if (err.type === 'entity.parse.failed' || err instanceof SyntaxError) {
-    return res.status(400).json({ error: 'Request body contains invalid JSON' });
+  if (res.headersSent) return next(err);
+  if (err instanceof HttpError) {
+    const body = { error: err.message };
+    if (err.code) body.code = err.code;
+    if (err.details) body.details = err.details;
+    if (err.current) body.current = err.current;
+    return res.status(err.status).json(body);
+  }
+  if (err.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'Тело запроса содержит некорректный JSON', code: 'BAD_JSON' });
+  }
+  if (err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Слишком большой запрос', code: 'TOO_LARGE' });
   }
   if (err.name === 'SequelizeValidationError') {
-    return res.status(400).json({ error: err.errors.map((e) => e.message).join('; ') });
+    return res.status(400).json({ error: err.errors.map((e) => e.message).join('; '), code: 'VALIDATION' });
   }
   if (err.name === 'SequelizeUniqueConstraintError') {
-    return res.status(409).json({ error: 'Record with the same unique field already exists' });
+    return res.status(409).json({ error: 'Такая запись уже существует', code: 'DUPLICATE' });
   }
   if (err.name === 'SequelizeForeignKeyConstraintError') {
-    return res.status(400).json({ error: 'Referenced record does not exist' });
+    return res.status(409).json({ error: 'Связанная запись не найдена или уже удалена', code: 'FK' });
   }
-  // Ошибки Mongoose: нарушение схемы и некорректное приведение типа
-  if (err.name === 'ValidationError') {
-    return res.status(400).json({
-      error: Object.values(err.errors).map((e) => e.message).join('; '),
-    });
+  if (err.name === 'SequelizeDatabaseError' && /deadlock/i.test(err.message)) {
+    return res.status(409).json({ error: 'Одновременное изменение, повторите действие', code: 'RETRY' });
   }
-  if (err.name === 'CastError') {
-    return res.status(400).json({ error: `Invalid value for field "${err.path}"` });
+  if (err.name === 'ValidationError' || err.name === 'CastError') {
+    return res.status(400).json({ error: 'Некорректные данные', code: 'VALIDATION' });
   }
   console.error('Unexpected server error:', err);
-  return res.status(500).json({ error: 'Internal Server Error' });
+  fileLog(`500 ${req.method} ${req.originalUrl} ${err.message}`);
+  return res.status(500).json({ error: 'Внутренняя ошибка сервера', code: 'INTERNAL' });
 });
 
 async function start() {
   if (!process.env.JWT_SECRET) {
     console.error('JWT_SECRET is not set: authentication will not work. Check the .env file.');
   }
-
   try {
     await sequelize.authenticate();
     console.log('PostgreSQL connection has been established successfully');
   } catch (err) {
     console.error('Unable to connect to PostgreSQL:', err.message);
   }
-
-  console.log('Connecting to MongoDB:', MONGO_URI);
+  console.log('Connecting to MongoDB:', MONGO_URI.replace(/\/\/[^@]*@/, '//***@'));
   await connectMongo();
+  mailer.verifyConnection();
 
   httpServer.listen(PORT, () => {
     const msg = `MedConnect API server is listening on http://localhost:${PORT}`;
     console.log(msg);
-    console.log('Socket.IO chat is attached (rooms consultation:<id>)');
     fileLog(msg);
   });
 }

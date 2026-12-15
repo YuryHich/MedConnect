@@ -1,198 +1,189 @@
-// Маршруты консультаций из лабораторной работы №1. Логика работы с временным
-// массивом заменена на вызовы методов Sequelize (ЛР №2), а доступ ограничен
-// аутентификацией и ролевой моделью (ЛР №3).
+// Консультации: запись пациентом, список по роли, смена статуса с защитой
+// от одновременных правок (revision).
 const express = require('express');
 const { Op, Sequelize } = require('sequelize');
-const { Consultation, Doctor, User } = require('../models');
+const { sequelize, Consultation, Doctor, User } = require('../models');
 const { authenticate } = require('../middleware/auth');
-const { parseId, badRequest } = require('../utils/http');
+const { httpError } = require('../lib/errors');
+const { validateBody, parseId, parseDate, parseTime, parseEnum } = require('../lib/validate');
+const { takeRevision, updateWithRevision } = require('../lib/revision');
+const { listParams } = require('../lib/query');
+const { assertBookable } = require('../lib/booking');
+const { relationTo } = require('../lib/access');
+const { nowLocal, toMinutes } = require('../lib/time');
+const { ROOM } = require('../sockets/rooms');
 
 const router = express.Router();
-
-// Все операции с консультациями требуют аутентификации: это медицинские данные
 router.use(authenticate);
 
-const REQUIRED_FIELDS = ['doctorId', 'patientName', 'date', 'startTime', 'endTime', 'format'];
-
-const INCLUDE_RELATIONS = [
-  {
-    model: Doctor,
-    as: 'doctor',
-    attributes: ['id', 'fullName', 'specialty', 'pricePerHour', 'rating'],
-  },
-  {
-    model: User,
-    as: 'patient',
-    attributes: ['id', 'email', 'fullName', 'role'],
-  },
+const INCLUDE = [
+  { model: Doctor, as: 'doctor', attributes: ['id', 'fullName', 'specialty', 'pricePerHour', 'city', 'userId'] },
+  { model: User, as: 'patient', attributes: ['id', 'email', 'fullName'] },
 ];
 
-function collectPayload(body) {
+const SORTS = {
+  date: [['date'], ['startTime']],
+  status: [['status']],
+  price: [['price']],
+  doctor: [[{ model: Doctor, as: 'doctor' }, 'fullName']],
+  patient: [['patientName']],
+  created: [['createdAt']],
+};
+
+function allowedStatuses(relation, consultation) {
+  if (consultation.status !== 'planned') return [];
+  if (relation === 'admin' || relation === 'doctor') return ['completed', 'cancelled'];
+  if (relation === 'patient') {
+    const now = nowLocal();
+    const started = consultation.date < now.date
+      || (consultation.date === now.date && toMinutes(consultation.startTime) <= now.minutes);
+    return started ? [] : ['cancelled'];
+  }
+  return [];
+}
+
+function view(consultation, user) {
+  const relation = relationTo(user, consultation);
+  const effective = user.role === 'admin' ? 'admin' : relation;
   return {
-    doctorId: Number(body.doctorId),
-    patientName: body.patientName,
-    date: body.date,
-    startTime: body.startTime,
-    endTime: body.endTime,
-    format: body.format,
-    status: body.status || 'planned',
-    price: body.price !== undefined ? Number(body.price) : 0,
+    id: consultation.id,
+    doctorId: consultation.doctorId,
+    userId: consultation.userId,
+    patientName: consultation.patientName,
+    patientEmail: effective === 'patient' ? null : consultation.patient?.email || null,
+    date: consultation.date,
+    startTime: consultation.startTime,
+    endTime: consultation.endTime,
+    format: consultation.format,
+    status: consultation.status,
+    price: consultation.price,
+    revision: consultation.revision,
+    createdAt: consultation.createdAt,
+    updatedAt: consultation.updatedAt,
+    doctor: consultation.doctor ? {
+      id: consultation.doctor.id,
+      fullName: consultation.doctor.fullName,
+      specialty: consultation.doctor.specialty,
+      city: consultation.doctor.city,
+    } : null,
+    relation,
+    allowedStatuses: allowedStatuses(effective, consultation),
   };
 }
 
-function missingFields(body) {
-  return REQUIRED_FIELDS.filter((field) => {
-    const value = body[field];
-    return value === undefined || value === null || String(value).trim() === '';
-  });
+async function loadAccessible(req, transaction) {
+  const id = parseId(req.params.id);
+  if (!id) throw httpError(400, 'Идентификатор консультации — целое положительное число');
+  const consultation = await Consultation.findByPk(id, { include: INCLUDE, transaction });
+  if (!consultation) throw httpError(404, 'Консультация не найдена');
+  if (!relationTo(req.user, consultation)) throw httpError(403, 'Это чужая консультация');
+  return consultation;
 }
 
-// Пациент работает только со своими записями, врач и администратор - со всеми
-function isOwnerOrStaff(req, consultation) {
-  if (req.user.role === 'admin' || req.user.role === 'doctor') return true;
-  return consultation.userId === req.user.id;
-}
+// GET /consultations?search=&status=&format=&period=upcoming|past&scope=doctor|patient
+//   &sort=date|status|price|doctor|patient|created&order=asc|desc&limit=&offset=
+router.get('/', async (req, res) => {
+  const { search, limit, offset, sort, order } = listParams(req.query, { sorts: SORTS, defaultSort: 'date' });
+  const { user } = req;
+  const and = [];
 
-// GET /consultations - список консультаций с поиском и пагинацией.
-// Параметры: ?search=строка&limit=число&offset=число&status=&format=
-router.get('/', async (req, res, next) => {
-  try {
-    const limit = Math.min(Math.max(Number(req.query.limit) || 5, 1), 50);
-    const offset = Math.max(Number(req.query.offset) || 0, 0);
+  const asPatient = { userId: user.id };
+  const asDoctor = user.doctorId ? { doctorId: user.doctorId } : null;
+  if (req.query.scope === 'patient') and.push(asPatient);
+  else if (req.query.scope === 'doctor') and.push(asDoctor || { id: null });
+  else if (user.role !== 'admin') and.push(asDoctor ? { [Op.or]: [asPatient, asDoctor] } : asPatient);
 
-    // Пациент видит только свои записи (ролевая модель из ЛР №3)
-    const where = req.user.role === 'patient' ? { userId: req.user.id } : {};
-    if (req.query.status) where.status = req.query.status;
-    if (req.query.format) where.format = req.query.format;
-
-    // Поиск выполняется на сервере по имени пациента и имени врача
-    const search = (req.query.search || '').trim();
-    if (search) {
-      const pattern = `%${search}%`;
-      where[Op.or] = [
+  if (Consultation.STATUSES.includes(req.query.status)) and.push({ status: req.query.status });
+  if (Consultation.FORMATS.includes(req.query.format)) and.push({ format: req.query.format });
+  const today = nowLocal().date;
+  if (req.query.period === 'upcoming') and.push({ date: { [Op.gte]: today } });
+  if (req.query.period === 'past') and.push({ date: { [Op.lt]: today } });
+  if (search) {
+    const pattern = `%${search}%`;
+    and.push({
+      [Op.or]: [
         { patientName: { [Op.iLike]: pattern } },
         Sequelize.where(Sequelize.col('doctor.fullName'), { [Op.iLike]: pattern }),
         Sequelize.where(Sequelize.col('doctor.specialty'), { [Op.iLike]: pattern }),
-      ];
-    }
-
-    const { rows, count } = await Consultation.findAndCountAll({
-      where,
-      include: INCLUDE_RELATIONS,
-      order: [['date', 'ASC'], ['startTime', 'ASC']],
-      limit,
-      offset,
-      subQuery: false,
-      distinct: true,
+      ],
     });
-
-    res.status(200).json({ items: rows, total: count, limit, offset });
-  } catch (err) {
-    next(err);
   }
+
+  const { rows, count } = await Consultation.findAndCountAll({
+    where: { [Op.and]: and },
+    include: INCLUDE,
+    order: [...SORTS[sort].map((parts) => [...parts, order]), ['id', 'ASC']],
+    limit,
+    offset,
+    subQuery: false,
+    distinct: true,
+  });
+  res.json({ items: rows.map((row) => view(row, user)), total: count, limit, offset });
 });
 
-// GET /consultations/:id - получение консультации по идентификатору
-router.get('/:id', async (req, res, next) => {
-  try {
-    const id = parseId(req.params.id);
-    if (id === null) {
-      return badRequest(res, 'Consultation id must be a positive integer');
-    }
-
-    const consultation = await Consultation.findByPk(id, { include: INCLUDE_RELATIONS });
-    if (!consultation) {
-      return res.status(404).json({ error: 'Consultation not found' });
-    }
-    if (!isOwnerOrStaff(req, consultation)) {
-      return res.status(403).json({ error: 'Access denied: consultation belongs to another user' });
-    }
-    return res.status(200).json(consultation);
-  } catch (err) {
-    return next(err);
-  }
+// GET /consultations/:id
+router.get('/:id', async (req, res) => {
+  res.json(view(await loadAccessible(req), req.user));
 });
 
-// POST /consultations - создание новой консультации
-router.post('/', async (req, res, next) => {
-  try {
-    const missing = missingFields(req.body || {});
-    if (missing.length > 0) {
-      return badRequest(res, `Missing required fields: ${missing.join(', ')}`);
-    }
-
-    const doctor = await Doctor.findByPk(Number(req.body.doctorId));
-    if (!doctor) {
-      return badRequest(res, `Doctor with id ${req.body.doctorId} does not exist`);
-    }
-
-    const created = await Consultation.create({
-      ...collectPayload(req.body),
-      // владелец записи берётся из токена, а не из тела запроса
+// POST /consultations { doctorId, date, startTime, endTime, format }
+router.post('/', async (req, res) => {
+  const values = validateBody(req.body, {
+    doctorId: (raw) => (parseId(raw) ? { value: parseId(raw) } : { error: 'Выберите врача' }),
+    date: (raw) => parseDate(raw),
+    startTime: (raw) => parseTime(raw, 'время начала'),
+    endTime: (raw) => parseTime(raw, 'время окончания'),
+    format: (raw) => parseEnum(raw, 'формат', Consultation.FORMATS),
+  });
+  if (values.startTime >= values.endTime) {
+    throw httpError(400, 'Время окончания должно быть позже начала', {
+      code: 'VALIDATION', details: { endTime: 'Окончание позже начала' },
+    });
+  }
+  const created = await sequelize.transaction(async (transaction) => {
+    const doctor = await Doctor.findByPk(values.doctorId, { transaction, lock: transaction.LOCK.UPDATE });
+    const minutes = await assertBookable({ doctor, user: req.user, transaction, ...values });
+    return Consultation.create({
+      ...values,
       userId: req.user.id,
+      patientName: req.user.fullName || req.user.email,
+      status: 'planned',
+      price: Math.round(doctor.pricePerHour * minutes / 60 * 100) / 100,
+    }, { transaction });
+  });
+  const full = await Consultation.findByPk(created.id, { include: INCLUDE });
+  res.status(201).json(view(full, req.user));
+});
+
+// PATCH /consultations/:id/status { status, revision }
+router.patch('/:id/status', async (req, res) => {
+  const consultation = await loadAccessible(req);
+  const { revision, rest } = takeRevision(req.body);
+  const { status } = validateBody(rest, {
+    status: (raw) => parseEnum(raw, 'статус', ['completed', 'cancelled']),
+  });
+  const current = async () => {
+    const fresh = await Consultation.findByPk(consultation.id, { include: INCLUDE });
+    return fresh ? view(fresh, req.user) : null;
+  };
+  if (consultation.revision !== revision) {
+    throw httpError(409, 'Статус консультации только что изменил другой пользователь', {
+      code: 'STALE_REVISION', current: await current(),
     });
-    const consultation = await Consultation.findByPk(created.id, { include: INCLUDE_RELATIONS });
-    return res.status(201).json(consultation);
-  } catch (err) {
-    return next(err);
   }
-});
-
-// PUT /consultations/:id - полное обновление консультации
-router.put('/:id', async (req, res, next) => {
-  try {
-    const id = parseId(req.params.id);
-    if (id === null) {
-      return badRequest(res, 'Consultation id must be a positive integer');
-    }
-
-    const consultation = await Consultation.findByPk(id);
-    if (!consultation) {
-      return res.status(404).json({ error: 'Consultation not found' });
-    }
-    if (!isOwnerOrStaff(req, consultation)) {
-      return res.status(403).json({ error: 'Access denied: consultation belongs to another user' });
-    }
-
-    const missing = missingFields(req.body || {});
-    if (missing.length > 0) {
-      return badRequest(res, `Missing required fields: ${missing.join(', ')}`);
-    }
-
-    const doctor = await Doctor.findByPk(Number(req.body.doctorId));
-    if (!doctor) {
-      return badRequest(res, `Doctor with id ${req.body.doctorId} does not exist`);
-    }
-
-    await Consultation.update(collectPayload(req.body), { where: { id } });
-    const updated = await Consultation.findByPk(id, { include: INCLUDE_RELATIONS });
-    return res.status(200).json(updated);
-  } catch (err) {
-    return next(err);
+  const allowed = view(consultation, req.user).allowedStatuses;
+  if (!allowed.includes(status)) {
+    throw httpError(403, consultation.status === 'planned'
+      ? 'Этот статус вам недоступен'
+      : 'Консультация уже проведена или отменена', { code: 'STATUS_FORBIDDEN' });
   }
-});
-
-// DELETE /consultations/:id - удаление консультации
-router.delete('/:id', async (req, res, next) => {
-  try {
-    const id = parseId(req.params.id);
-    if (id === null) {
-      return badRequest(res, 'Consultation id must be a positive integer');
-    }
-
-    const consultation = await Consultation.findByPk(id);
-    if (!consultation) {
-      return res.status(404).json({ error: 'Consultation not found' });
-    }
-    if (!isOwnerOrStaff(req, consultation)) {
-      return res.status(403).json({ error: 'Access denied: consultation belongs to another user' });
-    }
-
-    await Consultation.destroy({ where: { id } });
-    return res.status(204).send();
-  } catch (err) {
-    return next(err);
-  }
+  await updateWithRevision(Consultation, consultation.id, revision, { status }, {
+    loadCurrent: current,
+    message: 'Статус консультации только что изменил другой пользователь',
+  });
+  const result = await current();
+  req.app.get('io')?.to(ROOM(consultation.id)).emit('consultation:updated', { id: consultation.id });
+  res.json(result);
 });
 
 module.exports = router;

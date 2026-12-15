@@ -1,11 +1,14 @@
+name: medconnect-cp
+
 services:
   db:
     image: postgres:16-alpine
-    container_name: medconnect-compose-pg
+    container_name: medconnect-cp-pg
     environment:
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
       POSTGRES_DB: ${POSTGRES_DB}
+      TZ: Europe/Minsk
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
@@ -19,7 +22,7 @@ services:
 
   mongo:
     image: mongo:7
-    container_name: medconnect-compose-mongo
+    container_name: medconnect-cp-mongo
     volumes:
       - mongodata:/data/db
     healthcheck:
@@ -34,18 +37,24 @@ services:
 
   backend:
     build: ./server
-    container_name: medconnect-compose-backend
-    env_file: .env
+    container_name: medconnect-cp-backend
     environment:
       PORT: 5000
       DATABASE_URL: postgres://${POSTGRES_USER}:${POSTGRES_PASSWORD}@db:5432/${POSTGRES_DB}
       MONGO_URI: mongodb://mongo:27017/medconnect
       JWT_SECRET: ${JWT_SECRET}
-      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN}
-      CORS_ORIGIN: ${CORS_ORIGIN}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-8h}
+      CORS_ORIGIN: ${CORS_ORIGIN:-*}
+      PUBLIC_APP_URL: ${PUBLIC_APP_URL:-http://localhost}
+      APP_TIMEZONE: ${APP_TIMEZONE:-Europe/Minsk}
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      MAIL_FROM_NAME: ${MAIL_FROM_NAME:-MedConnect API}
       LOG_DIR: /app/logs
     ports:
-      - "5000:5000"
+      - "${BACKEND_PORT:-5000}:5000"
     volumes:
       - backend_logs:/app/logs
     depends_on:
@@ -70,9 +79,9 @@ services:
       args:
         VITE_API_URL: /api
         VITE_SOCKET_URL: ""
-    container_name: medconnect-compose-frontend
+    container_name: medconnect-cp-frontend
     ports:
-      - "80:80"
+      - "${FRONTEND_PORT:-80}:80"
     depends_on:
       backend:
         condition: service_healthy
@@ -82,7 +91,7 @@ services:
 
   pgadmin:
     image: dpage/pgadmin4:latest
-    container_name: medconnect-compose-pgadmin
+    container_name: medconnect-cp-pgadmin
     environment:
       PGADMIN_DEFAULT_EMAIL: ${PGADMIN_DEFAULT_EMAIL}
       PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_DEFAULT_PASSWORD}
@@ -98,7 +107,7 @@ services:
 
   mongo-express:
     image: mongo-express:latest
-    container_name: medconnect-compose-mongo-express
+    container_name: medconnect-cp-mongo-express
     environment:
       ME_CONFIG_MONGODB_URL: mongodb://mongo:27017
       ME_CONFIG_BASICAUTH: "false"
@@ -115,11 +124,11 @@ services:
 
 volumes:
   pgdata:
-    name: medconnect_compose_pgdata
+    name: medconnect_cp_pgdata
   mongodata:
-    name: medconnect_compose_mongodata
+    name: medconnect_cp_mongodata
   backend_logs:
-    name: medconnect_compose_logs
+    name: medconnect_cp_logs
 
 networks:
   frontend-net:

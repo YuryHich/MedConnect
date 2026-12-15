@@ -2,7 +2,6 @@ FROM node:20-alpine
 
 WORKDIR /app
 
-# Инструменты сборки нужны пакету bcrypt (нативные биндинги)
 RUN apk add --no-cache python3 make g++ wget
 
 COPY package*.json ./

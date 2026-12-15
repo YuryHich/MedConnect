@@ -1,9 +1,9 @@
 import axios from 'axios';
 
-// Базовый адрес API берётся из переменной окружения Vite (.env)
+// В Docker Nginx проксирует /api на backend, в разработке то же делает Vite (vite.config.js)
 const api = axios.create({
-  baseURL: import.meta.env.VITE_API_URL || 'http://localhost:3000/api',
-  timeout: 10000,
+  baseURL: import.meta.env.VITE_API_URL || '/api',
+  timeout: 15000,
 });
 
 export const TOKEN_KEY = 'medconnect.token';
@@ -13,6 +13,10 @@ export const getToken = () => localStorage.getItem(TOKEN_KEY);
 
 export function saveSession(token, user) {
   localStorage.setItem(TOKEN_KEY, token);
+  localStorage.setItem(USER_KEY, JSON.stringify(user));
+}
+
+export function saveUser(user) {
   localStorage.setItem(USER_KEY, JSON.stringify(user));
 }
 
@@ -30,66 +34,74 @@ export function getStoredUser() {
   }
 }
 
-// Перехватчик запроса: подставляет JWT в заголовок Authorization
 api.interceptors.request.use((config) => {
   const token = getToken();
-  if (token) {
-    config.headers.Authorization = `Bearer ${token}`;
-  }
+  if (token) config.headers.Authorization = `Bearer ${token}`;
   return config;
 });
 
-// Перехватчик ответа: приводит ошибки к единому виду и обрабатывает 401
+// Ошибка приводится к виду { message, status, code, details, current }
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.code === 'ERR_CANCELED') {
-      return Promise.reject(error);
-    }
-
+    if (axios.isCancel(error)) return Promise.reject(error);
+    const data = error.response?.data || {};
     if (error.response?.status === 401 && getToken()) {
-      // Токен истёк или недействителен - сессия завершается
       clearSession();
-      window.dispatchEvent(new Event('medconnect:unauthorized'));
+      window.dispatchEvent(new CustomEvent('medconnect:unauthorized', { detail: data.error }));
     }
-
-    const message = error.response?.data?.error
-      || (error.code === 'ECONNABORTED' ? 'Превышено время ожидания ответа сервера' : null)
-      || (error.response ? `Ошибка сервера: ${error.response.status}` : null)
-      || 'Сервер недоступен. Проверьте, запущен ли backend на порту 3000';
-
+    const message = data.error
+      || (error.code === 'ECONNABORTED' ? 'Сервер долго не отвечает, попробуйте ещё раз' : null)
+      || (error.response ? `Ошибка сервера: ${error.response.status}` : 'Нет связи с сервером');
     return Promise.reject(Object.assign(new Error(message), {
       status: error.response?.status ?? 0,
-      original: error,
+      code: data.code,
+      details: data.details,
+      current: data.current,
     }));
   }
 );
 
-// --- аутентификация --------------------------------------------------------
-export const login = (email, password) =>
-  api.post('/auth/login', { email, password }).then((r) => r.data);
+const data = (request) => request.then((response) => response.data);
 
-export const register = (payload) =>
-  api.post('/auth/register', payload).then((r) => r.data);
+// --- справочные данные ------------------------------------------------------
+export const fetchConfig = () => data(api.get('/config/validation'));
+export const fetchHolidays = (year) => data(api.get('/holidays', { params: { year } }));
 
-export const fetchProfile = (signal) =>
-  api.get('/profile', { signal }).then((r) => r.data);
+// --- аутентификация ---------------------------------------------------------
+export const login = (body) => data(api.post('/auth/login', body));
+export const register = (body) => data(api.post('/auth/register', body));
+export const verifyEmail = (token) => data(api.post('/auth/verify-email', { token }));
+export const resendVerification = (email) => data(api.post('/auth/resend-verification', { email }));
+export const forgotPassword = (email) => data(api.post('/auth/forgot-password', { email }));
+export const resetPassword = (body) => data(api.post('/auth/reset-password', body));
+export const fetchMe = () => data(api.get('/auth/me'));
+export const updateMe = (body) => data(api.patch('/auth/me', body));
+export const changePassword = (body) => data(api.post('/auth/change-password', body));
+export const deleteMe = (password) => data(api.delete('/auth/me', { data: { password } }));
 
-// --- консультации ----------------------------------------------------------
-export const fetchConsultations = (params, signal) =>
-  api.get('/consultations', { params, signal }).then((r) => r.data);
+// --- врачи и отзывы ---------------------------------------------------------
+export const fetchDoctors = (params, signal) => data(api.get('/doctors', { params, signal }));
+export const fetchSpecialties = () => data(api.get('/doctors/specialties'));
+export const fetchUnlinkedDoctors = () => data(api.get('/doctors/unlinked'));
+export const fetchDoctor = (id, signal) => data(api.get(`/doctors/${id}`, { signal }));
+export const updateDoctor = (id, body) => data(api.patch(`/doctors/${id}`, body));
+export const fetchSlots = (id, date, signal) => data(api.get(`/doctors/${id}/slots`, { params: { date }, signal }));
+export const fetchWeather = (id) => data(api.get(`/doctors/${id}/weather`));
+export const fetchReviews = (id) => data(api.get(`/doctors/${id}/reviews`));
+export const addReview = (id, body) => data(api.post(`/doctors/${id}/reviews`, body));
+export const deleteReview = (id, reviewId) => data(api.delete(`/doctors/${id}/reviews/${reviewId}`));
 
-export const addConsultation = (payload) =>
-  api.post('/consultations', payload).then((r) => r.data);
+// --- консультации -----------------------------------------------------------
+export const fetchConsultations = (params, signal) => data(api.get('/consultations', { params, signal }));
+export const fetchConsultation = (id, signal) => data(api.get(`/consultations/${id}`, { signal }));
+export const bookConsultation = (body) => data(api.post('/consultations', body));
+export const setConsultationStatus = (id, body) => data(api.patch(`/consultations/${id}/status`, body));
 
-export const updateConsultation = (id, payload) =>
-  api.put(`/consultations/${id}`, payload).then((r) => r.data);
-
-export const deleteConsultation = (id) =>
-  api.delete(`/consultations/${id}`).then((r) => r.data);
-
-// --- врачи -----------------------------------------------------------------
-export const fetchDoctors = (signal) =>
-  api.get('/doctors', { params: { limit: 50 }, signal }).then((r) => r.data);
+// --- администрирование ------------------------------------------------------
+export const fetchUsers = (params, signal) => data(api.get('/users', { params, signal }));
+export const changeUserRole = (id, body) => data(api.patch(`/users/${id}/role`, body));
+export const deleteUser = (id) => data(api.delete(`/users/${id}`));
+export const fetchStats = () => data(api.get('/stats'));
 
 export default api;

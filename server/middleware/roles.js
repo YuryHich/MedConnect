@@ -1,15 +1,11 @@
-// Ролевая модель доступа (RBAC). Используется после middleware authenticate,
-// поэтому в req.user уже находятся данные из проверенного JWT.
+// Ролевая модель доступа (RBAC). Используется после authenticate.
+const { httpError } = require('../lib/errors');
 
 function requireRole(...roles) {
   return (req, res, next) => {
-    if (!req.user) {
-      return res.status(401).json({ error: 'Authentication is required' });
-    }
+    if (!req.user) return next(httpError(401, 'Требуется вход в систему', { code: 'AUTH_REQUIRED' }));
     if (!roles.includes(req.user.role)) {
-      return res.status(403).json({
-        error: `Access denied: role "${req.user.role}" is not allowed, required: ${roles.join(' or ')}`,
-      });
+      return next(httpError(403, 'Недостаточно прав для этого действия', { code: 'FORBIDDEN' }));
     }
     return next();
   };
