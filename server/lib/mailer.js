@@ -1,15 +1,25 @@
-// Отправка писем через SMTP (Gmail с паролем приложения).
-// Без настроек SMTP письма не уходят, а ссылка пишется в лог сервера.
+// Письма: Brevo по HTTPS (Render, порт 443) или SMTP Gmail (локальный Docker).
+// Если задан BREVO_API_KEY, используется только Brevo. Иначе — SMTP.
+// Без обоих вариантов ссылка пишется в лог сервера.
 const dns = require('dns').promises;
 const nodemailer = require('nodemailer');
 
 const FROM_NAME = process.env.MAIL_FROM_NAME || 'MedConnect API';
 const APP_URL = (process.env.PUBLIC_APP_URL || 'http://localhost').replace(/\/+$/, '');
+const BREVO_URL = 'https://api.brevo.com/v3/smtp/email';
 
 let transport = null;
 
-function isConfigured() {
+function brevoConfigured() {
+  return Boolean(process.env.BREVO_API_KEY && process.env.BREVO_SENDER_EMAIL);
+}
+
+function smtpConfigured() {
   return Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
+}
+
+function isConfigured() {
+  return brevoConfigured() || smtpConfigured();
 }
 
 // Nodemailer резолвит хост через dns.resolve, который обходит системный резолвер
@@ -55,19 +65,45 @@ function layout({ title, intro, actionText, actionUrl, outro }) {
   </table></td></tr></table></body></html>`;
 }
 
+async function sendViaBrevo({ to, subject, text, html }) {
+  const response = await fetch(BREVO_URL, {
+    method: 'POST',
+    headers: {
+      'api-key': process.env.BREVO_API_KEY,
+      accept: 'application/json',
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({
+      sender: { name: FROM_NAME, email: process.env.BREVO_SENDER_EMAIL },
+      to: [{ email: to }],
+      subject,
+      htmlContent: html,
+      textContent: text,
+    }),
+  });
+  if (!response.ok) {
+    const body = await response.text();
+    throw new Error(`Brevo ${response.status}: ${body.slice(0, 300)}`);
+  }
+}
+
 async function send({ to, subject, text, html, link }) {
   if (!isConfigured()) {
-    console.warn(`[mail] SMTP не настроен. Письмо «${subject}» для ${to}: ${link}`);
+    console.warn(`[mail] почта не настроена. Письмо «${subject}» для ${to}: ${link}`);
     return { sent: false };
   }
   try {
-    await (await getTransport()).sendMail({
-      from: { name: FROM_NAME, address: process.env.SMTP_USER },
-      to,
-      subject,
-      text,
-      html,
-    });
+    if (brevoConfigured()) {
+      await sendViaBrevo({ to, subject, text, html });
+    } else {
+      await (await getTransport()).sendMail({
+        from: { name: FROM_NAME, address: process.env.SMTP_USER },
+        to,
+        subject,
+        text,
+        html,
+      });
+    }
     return { sent: true };
   } catch (err) {
     console.error(`[mail] не удалось отправить «${subject}» для ${to}:`, err.message);
@@ -110,8 +146,24 @@ function sendPasswordReset(user, token, minutes) {
 }
 
 async function verifyConnection() {
-  if (!isConfigured()) {
-    console.warn('[mail] SMTP_HOST/SMTP_USER/SMTP_PASS не заданы — ссылки из писем будут в логе сервера');
+  if (brevoConfigured()) {
+    try {
+      const response = await fetch('https://api.brevo.com/v3/account', {
+        headers: { 'api-key': process.env.BREVO_API_KEY, accept: 'application/json' },
+      });
+      if (!response.ok) {
+        const body = await response.text();
+        throw new Error(`Brevo ${response.status}: ${body.slice(0, 300)}`);
+      }
+      console.log(`[mail] Brevo готов как «${FROM_NAME}» <${process.env.BREVO_SENDER_EMAIL}>`);
+      return true;
+    } catch (err) {
+      console.error('[mail] Brevo недоступен:', err.message);
+      return false;
+    }
+  }
+  if (!smtpConfigured()) {
+    console.warn('[mail] нет BREVO_API_KEY и SMTP — ссылки из писем будут в логе сервера');
     return false;
   }
   try {

@@ -1,0 +1,57 @@
+# Выкладка ветки cpRender. Секреты в файл не входят: Render спросит их при создании.
+# Имена сервисов должны быть свободны. Если заняты, поменяйте name ниже и адреса в гайде.
+
+services:
+  - type: web
+    name: medconnect-api
+    runtime: node
+    plan: free
+    region: frankfurt
+    branch: cpRender
+    rootDir: server
+    buildCommand: npm install
+    startCommand: npm run start:render
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "20"
+      - key: DB_SSL
+        value: "true"
+      - key: JWT_EXPIRES_IN
+        value: 8h
+      - key: APP_TIMEZONE
+        value: Europe/Minsk
+      - key: MAIL_FROM_NAME
+        value: MedConnect API
+      - key: DATABASE_URL
+        sync: false
+      - key: MONGO_URI
+        sync: false
+      - key: JWT_SECRET
+        sync: false
+      - key: PUBLIC_APP_URL
+        sync: false
+      - key: CORS_ORIGIN
+        sync: false
+      - key: BREVO_API_KEY
+        sync: false
+      - key: BREVO_SENDER_EMAIL
+        sync: false
+
+  - type: web
+    name: medconnect-web
+    runtime: static
+    region: frankfurt
+    branch: cpRender
+    rootDir: client
+    buildCommand: npm install --include=dev && npm run build
+    staticPublishPath: dist
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html
+    envVars:
+      - key: VITE_API_URL
+        sync: false
+      - key: VITE_SOCKET_URL
+        sync: false
