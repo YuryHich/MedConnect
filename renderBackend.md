@@ -15,8 +15,9 @@ PUBLIC_APP_URL=https://medconnect-web.onrender.com
 CORS_ORIGIN=https://medconnect-web.onrender.com
 APP_TIMEZONE=Europe/Minsk
 MAIL_FROM_NAME=MedConnect API
-BREVO_API_KEY=ключ-из-кабинета-brevo
-BREVO_SENDER_EMAIL=gicurij78@gmail.com
+MAILJET_API_KEY=ключ-API-из-кабинета-mailjet
+MAILJET_SECRET_KEY=секретный-ключ-из-кабинета-mailjet
+MAILJET_SENDER_EMAIL=gicurij78@gmail.com
 ```
 
 Что заменить на свои значения:
@@ -25,7 +26,7 @@ BREVO_SENDER_EMAIL=gicurij78@gmail.com
 - `MONGO_URI` — строка Atlas с паролем и базой `medconnect`.
 - `JWT_SECRET` — любая своя фраза, не `replace-this-on-the-server` из примера.
 - `PUBLIC_APP_URL` и `CORS_ORIGIN` — фактический адрес статического сайта, если имя не `medconnect-web`.
-- `BREVO_API_KEY` — ключ, который Brevo показал один раз.
+- `MAILJET_API_KEY` и `MAILJET_SECRET_KEY` — пара ключей со страницы API key management. Секрет сохраните сразу.
 
 `NODE_VERSION`, `DB_SSL`, `JWT_EXPIRES_IN`, `APP_TIMEZONE` и `MAIL_FROM_NAME` уже проставлены в `render.yaml`. Если Blueprint их не спрашивает, вставлять второй раз не нужно.
 

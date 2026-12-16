@@ -33,9 +33,11 @@ services:
         sync: false
       - key: CORS_ORIGIN
         sync: false
-      - key: BREVO_API_KEY
+      - key: MAILJET_API_KEY
         sync: false
-      - key: BREVO_SENDER_EMAIL
+      - key: MAILJET_SECRET_KEY
+        sync: false
+      - key: MAILJET_SENDER_EMAIL
         sync: false
 
   - type: web

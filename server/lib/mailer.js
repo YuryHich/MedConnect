@@ -1,17 +1,22 @@
-// Письма: Brevo по HTTPS (Render, порт 443) или SMTP Gmail (локальный Docker).
-// Если задан BREVO_API_KEY, используется только Brevo. Иначе — SMTP.
+// Письма: Mailjet по HTTPS (Render, порт 443) или SMTP Gmail (локальный Docker).
+// Если заданы ключи Mailjet, используется только Mailjet. Иначе — SMTP.
 // Без обоих вариантов ссылка пишется в лог сервера.
 const dns = require('dns').promises;
 const nodemailer = require('nodemailer');
 
 const FROM_NAME = process.env.MAIL_FROM_NAME || 'MedConnect API';
 const APP_URL = (process.env.PUBLIC_APP_URL || 'http://localhost').replace(/\/+$/, '');
-const BREVO_URL = 'https://api.brevo.com/v3/smtp/email';
+const MAILJET_SEND_URL = 'https://api.mailjet.com/v3.1/send';
 
 let transport = null;
 
-function brevoConfigured() {
-  return Boolean(process.env.BREVO_API_KEY && process.env.BREVO_SENDER_EMAIL);
+function mailjetConfigured() {
+  return Boolean(process.env.MAILJET_API_KEY && process.env.MAILJET_SECRET_KEY && process.env.MAILJET_SENDER_EMAIL);
+}
+
+function mailjetAuthHeader() {
+  const token = Buffer.from(`${process.env.MAILJET_API_KEY}:${process.env.MAILJET_SECRET_KEY}`).toString('base64');
+  return `Basic ${token}`;
 }
 
 function smtpConfigured() {
@@ -19,7 +24,7 @@ function smtpConfigured() {
 }
 
 function isConfigured() {
-  return brevoConfigured() || smtpConfigured();
+  return mailjetConfigured() || smtpConfigured();
 }
 
 // Nodemailer резолвит хост через dns.resolve, который обходит системный резолвер
@@ -65,25 +70,38 @@ function layout({ title, intro, actionText, actionUrl, outro }) {
   </table></td></tr></table></body></html>`;
 }
 
-async function sendViaBrevo({ to, subject, text, html }) {
-  const response = await fetch(BREVO_URL, {
+async function sendViaMailjet({ to, subject, text, html }) {
+  const response = await fetch(MAILJET_SEND_URL, {
     method: 'POST',
     headers: {
-      'api-key': process.env.BREVO_API_KEY,
-      accept: 'application/json',
+      authorization: mailjetAuthHeader(),
       'content-type': 'application/json',
     },
     body: JSON.stringify({
-      sender: { name: FROM_NAME, email: process.env.BREVO_SENDER_EMAIL },
-      to: [{ email: to }],
-      subject,
-      htmlContent: html,
-      textContent: text,
+      Messages: [
+        {
+          From: { Email: process.env.MAILJET_SENDER_EMAIL, Name: FROM_NAME },
+          To: [{ Email: to }],
+          Subject: subject,
+          TextPart: text,
+          HTMLPart: html,
+        },
+      ],
     }),
   });
+  const body = await response.text();
   if (!response.ok) {
-    const body = await response.text();
-    throw new Error(`Brevo ${response.status}: ${body.slice(0, 300)}`);
+    throw new Error(`Mailjet ${response.status}: ${body.slice(0, 300)}`);
+  }
+  let payload;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    payload = null;
+  }
+  const status = payload?.Messages?.[0]?.Status;
+  if (status && status !== 'success') {
+    throw new Error(`Mailjet ${status}: ${body.slice(0, 300)}`);
   }
 }
 
@@ -93,8 +111,8 @@ async function send({ to, subject, text, html, link }) {
     return { sent: false };
   }
   try {
-    if (brevoConfigured()) {
-      await sendViaBrevo({ to, subject, text, html });
+    if (mailjetConfigured()) {
+      await sendViaMailjet({ to, subject, text, html });
     } else {
       await (await getTransport()).sendMail({
         from: { name: FROM_NAME, address: process.env.SMTP_USER },
@@ -146,24 +164,24 @@ function sendPasswordReset(user, token, minutes) {
 }
 
 async function verifyConnection() {
-  if (brevoConfigured()) {
+  if (mailjetConfigured()) {
     try {
-      const response = await fetch('https://api.brevo.com/v3/account', {
-        headers: { 'api-key': process.env.BREVO_API_KEY, accept: 'application/json' },
+      const response = await fetch('https://api.mailjet.com/v3/REST/user', {
+        headers: { authorization: mailjetAuthHeader() },
       });
       if (!response.ok) {
         const body = await response.text();
-        throw new Error(`Brevo ${response.status}: ${body.slice(0, 300)}`);
+        throw new Error(`Mailjet ${response.status}: ${body.slice(0, 300)}`);
       }
-      console.log(`[mail] Brevo готов как «${FROM_NAME}» <${process.env.BREVO_SENDER_EMAIL}>`);
+      console.log(`[mail] Mailjet готов как «${FROM_NAME}» <${process.env.MAILJET_SENDER_EMAIL}>`);
       return true;
     } catch (err) {
-      console.error('[mail] Brevo недоступен:', err.message);
+      console.error('[mail] Mailjet недоступен:', err.message);
       return false;
     }
   }
   if (!smtpConfigured()) {
-    console.warn('[mail] нет BREVO_API_KEY и SMTP — ссылки из писем будут в логе сервера');
+    console.warn('[mail] нет ключей Mailjet и SMTP — ссылки из писем будут в логе сервера');
     return false;
   }
   try {

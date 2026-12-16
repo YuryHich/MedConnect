@@ -164,7 +164,7 @@ TURN-сервером. На телефонах и планшетах кнопк�
 
 ### Публикация
 
-Ветка `cpRender`: Render, Supabase, MongoDB Atlas и письма через Brevo. Порядок и готовые блоки переменных — в [renderHosting.md](renderHosting.md), проверка — в [renderTesting.md](renderTesting.md).
+Ветка `cpRender`: Render, Supabase, MongoDB Atlas и письма через Mailjet. Порядок и готовые блоки переменных — в [renderHosting.md](renderHosting.md), проверка — в [renderTesting.md](renderTesting.md).
 
 ### Публикация на VPS
 
